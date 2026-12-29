@@ -20,6 +20,13 @@ from pathlib import Path
 import runpod
 import torch
 
+# PyTorch 2.6+/2.8 defaults torch.load(..., weights_only=True), which breaks Whisper & LatentSync checkpoints
+_orig_torch_load = torch.load
+def _compat_torch_load(*args, **kwargs):
+    kwargs.setdefault("weights_only", False)
+    return _orig_torch_load(*args, **kwargs)
+torch.load = _compat_torch_load
+
 VOLUME_DIR = Path(os.environ.get("ZN_VOLUME_DIR", "/runpod-volume"))
 LATENTSYNC_DIR = Path(os.environ.get("ZN_LATENTSYNC_DIR", "/app/LatentSync"))
 AVATARS_DIR = VOLUME_DIR / "avatars"
