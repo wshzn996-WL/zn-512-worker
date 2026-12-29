@@ -16,50 +16,49 @@ WORKDIR /app
 # Clone official LatentSync 1.6 source
 RUN git clone --depth 1 https://github.com/bytedance/LatentSync.git /app/LatentSync
 
-# Install unified Python deps for BOTH LatentSync 1.6 (512px) AND IndexTTS-2.5 (voice cloning)
+# Install proven Python 3.11 compatible deps for BOTH LatentSync 1.6 (512px) AND IndexTTS-2.5
 RUN pip install --upgrade pip && \
     pip install \
-    "numpy==1.26.4" \
     runpod==1.7.7 \
     diffusers==0.32.2 \
     transformers==4.52.1 \
     tokenizers==0.21.0 \
     accelerate==1.8.1 \
-    huggingface-hub==0.30.2 \
-    safetensors==0.5.2 \
-    omegaconf==2.3.0 \
-    einops==0.8.1 \
+    huggingface-hub>=0.30.2 \
+    safetensors>=0.5.2 \
+    omegaconf>=2.3.0 \
+    einops>=0.8.1 \
     DeepCache==0.1.1 \
     onnxruntime-gpu==1.21.0 \
-    opencv-python-headless==4.10.0.84 \
+    opencv-python-headless \
     decord==0.6.0 \
-    matplotlib==3.9.2 \
-    scikit-image==0.24.0 \
-    soundfile==0.12.1 \
-    librosa==0.10.2.post1 \
-    imageio==2.36.0 \
-    imageio-ffmpeg==0.5.1 \
+    matplotlib \
+    scikit-image \
+    soundfile \
+    librosa>=0.11.0 \
+    imageio \
+    imageio-ffmpeg \
     ffmpeg-python==0.2.0 \
-    scipy==1.14.1 \
-    kornia==0.8.0 \
-    lpips==0.1.4 \
-    av==13.1.0 \
+    scipy \
+    kornia==0.7.3 \
+    av \
     python-speech-features==0.6 \
-    cn2an==0.5.22 \
+    cn2an \
     jieba==0.42.1 \
-    json5==0.10.0 \
+    json5 \
     munch==4.0.0 \
     sentencepiece>=0.2.1 \
     descript-audiotools==0.7.2 \
     g2p-en==2.1.0 \
-    textstat>=0.7.10 \
-    wetext>=0.0.9 \
-    modelscope==1.27.0 \
-    fugashi>=1.2.0 \
-    unidic-lite>=1.0.0 \
-    pandas==2.2.3 \
-    tqdm && \
-    python3 -c "import nltk; nltk.download('averaged_perceptron_tagger_eng', quiet=True); nltk.download('cmudict', quiet=True)" || true
+    textstat \
+    wetext>=0.2.0 \
+    modelscope \
+    fugashi \
+    unidic-lite \
+    pandas \
+    tqdm
+
+RUN python3 -c "import nltk; nltk.download('averaged_perceptron_tagger_eng', quiet=True); nltk.download('cmudict', quiet=True)" || true
 
 # Replace insightface detector with our verified pure-ONNX SCRFD + 2D-106 detector
 COPY face_detector_onnx.py /app/LatentSync/latentsync/utils/face_detector.py
