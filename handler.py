@@ -277,13 +277,32 @@ def _handle_tts(inp: dict):
         if str(INDEXTTS_DIR) not in sys.path:
             sys.path.insert(0, str(INDEXTTS_DIR))
         if _loaded_tts is None:
+            try:
+                import transformers.pytorch_utils as _tpu
+                if not hasattr(_tpu, "is_torch_greater_or_equal_than_1_13"):
+                    _tpu.is_torch_greater_or_equal_than_1_13 = True
+                if not hasattr(_tpu, "is_torch_greater_or_equal_than_2_0"):
+                    _tpu.is_torch_greater_or_equal_than_2_0 = True
+            except Exception:
+                pass
+            ckpt_root = INDEXTTS_DIR / "checkpoints"
+            hf_root = ckpt_root / "hf_cache"
+            aux_paths = {
+                "w2v_bert": str(hf_root / "w2v-bert-2.0"),
+                "semantic_codec": str(hf_root / "semantic_codec" / "model.safetensors"),
+                "campplus": str(hf_root / "campplus_cn_common.bin"),
+                "bigvgan": str(hf_root / "bigvgan"),
+            }
             os.chdir(str(INDEXTTS_DIR))
             from indextts.infer_v2 import IndexTTS2
             _loaded_tts = IndexTTS2(
-                cfg_path=str(INDEXTTS_DIR / "checkpoints" / "config.yaml"),
-                model_dir=str(INDEXTTS_DIR / "checkpoints"),
+                cfg_path=str(ckpt_root / "config.yaml"),
+                model_dir=str(ckpt_root),
                 use_fp16=True,
                 device="cuda:0",
+                use_cuda_kernel=False,
+                use_qwen_emo=False,
+                aux_paths=aux_paths,
             )
 
         out_1x = tdp / "out_1x.wav"

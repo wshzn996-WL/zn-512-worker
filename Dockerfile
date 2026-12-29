@@ -4,7 +4,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     ZN_VOLUME_DIR=/runpod-volume \
-    ZN_LATENTSYNC_DIR=/app/LatentSync
+    ZN_LATENTSYNC_DIR=/app/LatentSync \
+    HF_HUB_OFFLINE=0
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg git libgl1 libglib2.0-0 curl ca-certificates && \
@@ -15,17 +16,19 @@ WORKDIR /app
 # Clone official LatentSync 1.6 source
 RUN git clone --depth 1 https://github.com/bytedance/LatentSync.git /app/LatentSync
 
-# Install Python deps matching LatentSync 1.6 requirements (pure ONNXRuntime GPU + RunPod SDK)
+# Install unified Python deps for BOTH LatentSync 1.6 (512px) AND IndexTTS-2.5 (voice cloning)
 RUN pip install --upgrade pip && \
     pip install \
-    numpy==1.26.4 \
+    "numpy==1.26.4" \
     runpod==1.7.7 \
     diffusers==0.32.2 \
-    transformers==4.48.0 \
-    accelerate==0.26.1 \
+    transformers==4.52.1 \
+    tokenizers==0.21.0 \
+    accelerate==1.8.1 \
     huggingface-hub==0.30.2 \
+    safetensors==0.5.2 \
     omegaconf==2.3.0 \
-    einops==0.7.0 \
+    einops==0.8.1 \
     DeepCache==0.1.1 \
     onnxruntime-gpu==1.21.0 \
     opencv-python-headless==4.10.0.84 \
@@ -42,7 +45,21 @@ RUN pip install --upgrade pip && \
     lpips==0.1.4 \
     av==13.1.0 \
     python-speech-features==0.6 \
-    tqdm
+    cn2an==0.5.22 \
+    jieba==0.42.1 \
+    json5==0.10.0 \
+    munch==4.0.0 \
+    sentencepiece>=0.2.1 \
+    descript-audiotools==0.7.2 \
+    g2p-en==2.1.0 \
+    textstat>=0.7.10 \
+    wetext>=0.0.9 \
+    modelscope==1.27.0 \
+    fugashi>=1.2.0 \
+    unidic-lite>=1.0.0 \
+    pandas==2.2.3 \
+    tqdm && \
+    python3 -c "import nltk; nltk.download('averaged_perceptron_tagger_eng', quiet=True); nltk.download('cmudict', quiet=True)" || true
 
 # Replace insightface detector with our verified pure-ONNX SCRFD + 2D-106 detector
 COPY face_detector_onnx.py /app/LatentSync/latentsync/utils/face_detector.py
@@ -96,17 +113,19 @@ assert os.path.isfile(os.path.join(buffalo, "2d106det.onnx")), "2d106det.onnx mi
 print("Baked base checkpoints successfully!")
 PY
 
-# Build-time import verification (guarantees zero missing Python packages at runtime)
+# Build-time import verification for BOTH LatentSync 1.6 AND IndexTTS-2.5
 RUN python3 - <<'PY'
 import sys
 sys.path.insert(0, "/app/LatentSync")
 import runpod, onnxruntime, cv2, av, decord, kornia, soundfile, librosa, skimage
+import torchaudio, cn2an, jieba, json5, munch, safetensors, sentencepiece, wetext, modelscope
+from wetext import Normalizer
 from diffusers import AutoencoderKL, DDIMScheduler
 from DeepCache import DeepCacheSDHelper
 from latentsync.models.unet import UNet3DConditionModel
 from latentsync.pipelines.lipsync_pipeline import LipsyncPipeline
 from latentsync.whisper.audio2feature import Audio2Feature
-print("ALL_RUNTIME_IMPORTS_VERIFIED_OK")
+print("ALL_LATENTSYNC_AND_INDEXTTS_IMPORTS_VERIFIED_OK")
 PY
 
 CMD ["python3", "-u", "/app/handler.py"]
