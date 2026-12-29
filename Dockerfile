@@ -16,18 +16,18 @@ WORKDIR /app
 # Clone official LatentSync 1.6 source
 RUN git clone --depth 1 https://github.com/bytedance/LatentSync.git /app/LatentSync
 
-# Install proven Python 3.11 compatible deps for BOTH LatentSync 1.6 (512px) AND IndexTTS-2.5
-RUN pip install --upgrade pip && \
-    pip install \
+# Install proven Python 3.11 Linux deps via uv (verified zero-conflict resolution for LatentSync 1.6 + IndexTTS-2.5)
+RUN pip install --no-cache-dir uv && \
+    uv pip install --system --no-cache \
     runpod==1.7.7 \
     diffusers==0.32.2 \
     transformers==4.52.1 \
     tokenizers==0.21.0 \
     accelerate==1.8.1 \
-    huggingface-hub>=0.30.2 \
-    safetensors>=0.5.2 \
-    omegaconf>=2.3.0 \
-    einops>=0.8.1 \
+    "huggingface-hub>=0.30.2" \
+    "safetensors>=0.5.2" \
+    "omegaconf>=2.3.0" \
+    "einops>=0.8.1" \
     DeepCache==0.1.1 \
     onnxruntime-gpu==1.21.0 \
     opencv-python-headless \
@@ -35,7 +35,8 @@ RUN pip install --upgrade pip && \
     matplotlib \
     scikit-image \
     soundfile \
-    librosa>=0.11.0 \
+    "librosa>=0.11.0" \
+    "numba>=0.60.0" \
     imageio \
     imageio-ffmpeg \
     ffmpeg-python==0.2.0 \
@@ -47,11 +48,11 @@ RUN pip install --upgrade pip && \
     jieba==0.42.1 \
     json5 \
     munch==4.0.0 \
-    sentencepiece>=0.2.1 \
+    "sentencepiece>=0.2.1" \
     descript-audiotools==0.7.2 \
     g2p-en==2.1.0 \
     textstat \
-    wetext>=0.2.0 \
+    "wetext>=0.2.0" \
     modelscope \
     fugashi \
     unidic-lite \
