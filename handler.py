@@ -17,8 +17,30 @@ import time
 import urllib.request
 from pathlib import Path
 
-import runpod
+_PROVIDER = os.environ.get("ZN_SERVERLESS_PROVIDER", "auto").strip().lower()
+serverless_sdk = None
+IS_PPIO = False
+if _PROVIDER == "ppio":
+    import ppio_gpus as serverless_sdk
+    IS_PPIO = True
+elif _PROVIDER == "runpod":
+    import runpod as serverless_sdk
+    IS_PPIO = False
+else:
+    try:
+        import runpod as serverless_sdk
+        IS_PPIO = False
+    except ImportError:
+        import ppio_gpus as serverless_sdk
+        IS_PPIO = True
 import torch
+
+
+def _progress_update(job, data: dict):
+    try:
+        serverless_sdk.serverless.progress_update(job, data)
+    except Exception:
+        pass
 
 # PyTorch 2.6+/2.8 defaults torch.load(..., weights_only=True), which breaks Whisper & LatentSync checkpoints
 _orig_torch_load = torch.load
@@ -353,8 +375,9 @@ def _handle_tts(inp: dict):
                 check=True,
             )
 
-        # Return lossless 24kHz WAV when <= 6MB (~125s speech), else crisp 192k MP3 so base64 stays under RunPod 10MB cap
-        if out_wav.stat().st_size <= 6 * 1024 * 1024:
+        # Return lossless 24kHz WAV when <= 2.5MB (~54s speech, safely under BOTH PPIO 4MiB and RunPod 10MB caps),
+        # else crisp 192k MP3 so longer speeches never exceed platform output limits
+        if out_wav.stat().st_size <= int(2.5 * 1024 * 1024):
             send_file = out_wav
             ctype = "audio/wav"
         else:
@@ -443,7 +466,7 @@ def _handle_compose(inp: dict, job):
         lmk_npy = base_video.with_suffix(".lmk3.npy")
         if not lmk_npy.exists() and AVATARS_DIR.exists() and str(base_video).startswith(str(AVATARS_DIR)):
             try:
-                runpod.serverless.progress_update(job, {"progress": 15, "stage": "首次加速：正在 4090 上永久预计算底片人脸关键点（仅首次 8 秒）..."})
+                _progress_update(job, {"progress": 15, "stage": "首次加速：正在 4090 上永久预计算底片人脸关键点（仅首次 8 秒）..."})
                 subprocess.run(
                     ["python3", "/app/precompute_landmarks.py", str(base_video)],
                     cwd=str(LATENTSYNC_DIR),
@@ -460,7 +483,7 @@ def _handle_compose(inp: dict, job):
             os.environ.pop("ZN_VERIFIED_LMK3_START", None)
 
         mode_label = "官方原版 512px" if ckpt_path.name == "latentsync_unet.pt" else "512px 精训"
-        runpod.serverless.progress_update(job, {"progress": 20, "stage": f"云端 4090 已就绪，正在 {mode_label} 渲染（{audio_dur:.1f}s · {steps}步）..."})
+        _progress_update(job, {"progress": 20, "stage": f"云端 4090 已就绪，正在 {mode_label} 渲染（{audio_dur:.1f}s · {steps}步）..."})
 
         pipe = _get_or_load_pipeline(ckpt_path, num_frames=num_frames, enable_deepcache=enable_deepcache)
         out_mp4 = tdp / "out.mp4"
@@ -486,26 +509,55 @@ def _handle_compose(inp: dict, job):
         if not out_mp4.exists():
             return {"ok": False, "error": "LatentSync did not produce output video"}
 
+        # Preserve full 24kHz broadcast-grade voice instead of LatentSync's 16kHz downsampled audio track!
+        # Video stream is copied losslessly (-c:v copy, ~0.2s) unless bitrate safety-net transcode is needed.
         dur = _probe_duration(out_mp4) or audio_dur
+        hi_audio = tdp / "audio_hi24k.wav"
+        hi_cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(raw_audio), "-vn"]
+        if audio_af:
+            hi_cmd += ["-af", ",".join(audio_af)]
+        hi_cmd += ["-acodec", "pcm_s16le", "-ar", "24000", "-ac", "1", str(hi_audio)]
+        try:
+            subprocess.run(hi_cmd, check=True)
+        except Exception:
+            hi_audio = wav_audio
+
         upload_mp4 = out_mp4
-        # Safety net: if MP4 bitrate is still bloated (> 3.5 Mbps), fast-transcode to crisp 1080P ~2.2 Mbps for 4x faster upload
         if dur > 0 and out_mp4.stat().st_size > int(dur * 480_000):
             fast_mp4 = tdp / "out_fast.mp4"
             subprocess.run(
                 [
-                    "ffmpeg", "-y", "-loglevel", "error", "-i", str(out_mp4),
+                    "ffmpeg", "-y", "-loglevel", "error", "-i", str(out_mp4), "-i", str(hi_audio),
+                    "-map", "0:v:0", "-map", "1:a:0",
                     "-c:v", "libx264", "-crf", "22", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-                    "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(fast_mp4),
+                    "-c:a", "aac", "-b:a", "192k", "-ar", "24000", "-ac", "1",
+                    "-shortest", "-movflags", "+faststart", str(fast_mp4),
                 ],
                 check=True,
             )
             if fast_mp4.exists() and fast_mp4.stat().st_size > 10240:
                 upload_mp4 = fast_mp4
+        else:
+            remux_mp4 = tdp / "out_hi24k.mp4"
+            try:
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-loglevel", "error", "-i", str(out_mp4), "-i", str(hi_audio),
+                        "-map", "0:v:0", "-map", "1:a:0",
+                        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "24000", "-ac", "1",
+                        "-shortest", "-movflags", "+faststart", str(remux_mp4),
+                    ],
+                    check=True,
+                )
+                if remux_mp4.exists() and remux_mp4.stat().st_size > 10240:
+                    upload_mp4 = remux_mp4
+            except Exception:
+                pass
         elapsed_ms = int((time.time() - t0) * 1000)
 
         upload_url = str(inp.get("uploadUrl") or "").strip()
         if upload_url:
-            runpod.serverless.progress_update(job, {"progress": 92, "stage": "正在高速回传 1080P 成片..."})
+            _progress_update(job, {"progress": 92, "stage": "正在高速回传 1080P 高清成片..."})
             _upload_file(upload_url, upload_mp4, token=str(inp.get("transferToken") or ""))
             return {
                 "ok": True,
@@ -515,12 +567,13 @@ def _handle_compose(inp: dict, job):
                 "sizeBytes": upload_mp4.stat().st_size,
             }
 
-        # Fallback: direct base64 return (ensure <= 7MB raw so base64 stays safely under RunPod 10MB limit)
-        send_mp4 = out_mp4
-        if send_mp4.stat().st_size > 7 * 1024 * 1024:
+        # Fallback: direct base64 return (stay safely under PPIO 4MiB / RunPod 10MB output cap)
+        send_mp4 = upload_mp4
+        max_raw_bytes = int(2.6 * 1024 * 1024) if IS_PPIO else int(7 * 1024 * 1024)
+        if send_mp4.stat().st_size > max_raw_bytes:
             compact = tdp / "out_compact.mp4"
             subprocess.run(
-                ["ffmpeg", "-y", "-loglevel", "error", "-i", str(out_mp4), "-c:v", "libx264", "-crf", "23", "-preset", "fast", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(compact)],
+                ["ffmpeg", "-y", "-loglevel", "error", "-i", str(upload_mp4), "-c:v", "libx264", "-crf", "24", "-preset", "fast", "-c:a", "aac", "-b:a", "160k", "-ar", "24000", "-movflags", "+faststart", str(compact)],
                 check=True,
             )
             send_mp4 = compact
@@ -548,4 +601,4 @@ def handler(job):
 
 
 if __name__ == "__main__":
-    runpod.serverless.start({"handler": handler})
+    serverless_sdk.serverless.start({"handler": handler})
