@@ -61,32 +61,8 @@ RUN pip install --no-cache-dir uv && \
 
 RUN python3 -c "import nltk; nltk.download('averaged_perceptron_tagger_eng', quiet=True); nltk.download('cmudict', quiet=True)" || true
 
-# Replace insightface detector with our verified pure-ONNX SCRFD + 2D-106 detector
-COPY face_detector_onnx.py /app/LatentSync/latentsync/utils/face_detector.py
-COPY precompute_landmarks.py /app/precompute_landmarks.py
-COPY handler.py /app/handler.py
-
-# Patch image_processor.py cleanly to use verified full-length landmark cache when available
-RUN python3 - <<'PY'
-p = "/app/LatentSync/latentsync/utils/image_processor.py"
-s = open(p, "r", encoding="utf-8").read()
-if "get_landmarks3" not in s:
-    import re
-    s = re.sub(
-        r"([ \t]+)bbox, landmark_2d_106 = self\.face_detector\(image\)\n(.*?landmarks3 = np\.round\(\[pt_left_eye, pt_right_eye, pt_nose\]\))",
-        lambda m: (
-            f'{m.group(1)}landmarks3 = self.face_detector.get_landmarks3(image) if hasattr(self.face_detector, "get_landmarks3") else None\n'
-            f'{m.group(1)}if landmarks3 is None:\n'
-            + "\n".join("    " + line for line in m.group(0).splitlines())
-        ),
-        s,
-        count=1,
-        flags=re.S,
-    )
-    open(p, "w", encoding="utf-8").write(s)
-PY
-
 # Pre-download lightweight base models (~600MB: sd-vae-ft-mse + whisper/tiny + buffalo_l ONNX)
+# Kept BEFORE COPY of worker scripts so future handler.py edits rebuild in ~15 seconds!
 RUN python3 - <<'PY'
 import os, zipfile, urllib.request
 from huggingface_hub import snapshot_download, hf_hub_download
@@ -111,6 +87,41 @@ os.remove(zip_path)
 assert os.path.isfile(os.path.join(buffalo, "det_10g.onnx")), "det_10g.onnx missing"
 assert os.path.isfile(os.path.join(buffalo, "2d106det.onnx")), "2d106det.onnx missing"
 print("Baked base checkpoints successfully!")
+PY
+
+# Replace insightface detector with our verified pure-ONNX SCRFD + 2D-106 detector
+COPY face_detector_onnx.py /app/LatentSync/latentsync/utils/face_detector.py
+COPY precompute_landmarks.py /app/precompute_landmarks.py
+COPY handler.py /app/handler.py
+
+# Patch image_processor.py (cached landmark lookup) & lipsync_pipeline.py (fast crisp 1080P crf=22 +faststart output)
+RUN python3 - <<'PY'
+import re
+p = "/app/LatentSync/latentsync/utils/image_processor.py"
+s = open(p, "r", encoding="utf-8").read()
+if "get_landmarks3" not in s:
+    s = re.sub(
+        r"([ \t]+)bbox, landmark_2d_106 = self\.face_detector\(image\)\n(.*?landmarks3 = np\.round\(\[pt_left_eye, pt_right_eye, pt_nose\]\))",
+        lambda m: (
+            f'{m.group(1)}landmarks3 = self.face_detector.get_landmarks3(image) if hasattr(self.face_detector, "get_landmarks3") else None\n'
+            f'{m.group(1)}if landmarks3 is None:\n'
+            + "\n".join("    " + line for line in m.group(0).splitlines())
+        ),
+        s,
+        count=1,
+        flags=re.S,
+    )
+    open(p, "w", encoding="utf-8").write(s)
+
+lp = "/app/LatentSync/latentsync/pipelines/lipsync_pipeline.py"
+ls = open(lp, "r", encoding="utf-8").read()
+if "-crf 18" in ls:
+    ls = ls.replace(
+        "-c:v libx264 -crf 18 -c:a aac -q:v 0 -q:a 0",
+        "-c:v libx264 -crf 22 -preset veryfast -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart",
+    )
+    open(lp, "w", encoding="utf-8").write(ls)
+    print("Patched lipsync_pipeline.py to crisp faststart crf=22!")
 PY
 
 # Build-time import verification for BOTH LatentSync 1.6 AND IndexTTS-2.5

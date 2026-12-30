@@ -9,7 +9,10 @@ import time
 import cv2
 import numpy as np
 
-sys.path.insert(0, os.environ.get("ZN_LATENTSYNC_DIR", "/app/LatentSync"))
+latentsync_dir = os.environ.get("ZN_LATENTSYNC_DIR", "/app/LatentSync")
+if os.path.isdir(latentsync_dir):
+    os.chdir(latentsync_dir)
+sys.path.insert(0, latentsync_dir)
 from latentsync.utils.face_detector import FaceDetector
 
 
