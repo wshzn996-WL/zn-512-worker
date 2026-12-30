@@ -122,11 +122,37 @@ def _resolve_avatar_file(filename: str, fallback_names=(), asset_base_url: str =
     raise FileNotFoundError(f"Avatar asset not found on volume or cache: {filename}")
 
 
+def _ensure_official_base_unet() -> Path:
+    """Ensure official ByteDance LatentSync 1.6 (512x512) base UNet exists on network volume."""
+    CKPT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    target = CKPT_CACHE_DIR / "latentsync_unet.pt"
+    if target.exists() and target.stat().st_size > 500 * 1024 * 1024:
+        return target
+    baked = LATENTSYNC_DIR / "checkpoints" / "latentsync_unet.pt"
+    if baked.exists() and baked.stat().st_size > 500 * 1024 * 1024:
+        return baked
+    print("[RunPod-512] Downloading official ByteDance/LatentSync-1.6 latentsync_unet.pt (~1.3GB) to network volume...", flush=True)
+    from huggingface_hub import hf_hub_download
+    tmp_dir = Path(tempfile.mkdtemp(prefix="zn_base_unet_"))
+    try:
+        dl = Path(hf_hub_download(repo_id="ByteDance/LatentSync-1.6", filename="latentsync_unet.pt", local_dir=str(tmp_dir)))
+        tmp_dst = CKPT_CACHE_DIR / f".latentsync_unet.pt.{os.getpid()}.tmp"
+        shutil.copy2(dl, tmp_dst)
+        tmp_dst.replace(target)
+        print(f"[RunPod-512] Cached official latentsync_unet.pt ({target.stat().st_size // (1024*1024)} MB)", flush=True)
+        return target
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def _resolve_ckpt(delta_file: str, asset_base_url: str = "", asset_token: str = "") -> Path:
-    stem = Path(delta_file).stem.replace("_delta", "")
+    raw = str(delta_file or "").strip()
+    if raw.lower() in ("", "latentsync_unet.pt", "official_base", "official", "base"):
+        return _ensure_official_base_unet()
+    stem = Path(raw).stem.replace("_delta", "")
     return _resolve_avatar_file(
         f"{stem}_finetuned.pt",
-        fallback_names=(delta_file, "wanglin_ls16_512_finetuned.pt"),
+        fallback_names=(raw, "wanglin_ls16_512_finetuned.pt"),
         asset_base_url=asset_base_url,
         asset_token=asset_token,
     )
@@ -234,12 +260,14 @@ def _handle_health():
     _ensure_ckpt_symlinks()
     gpu = _probe_gpu()
     deltas = sorted([p.name for p in AVATARS_DIR.glob("*.pt")]) if AVATARS_DIR.exists() else []
+    if (CKPT_CACHE_DIR / "latentsync_unet.pt").exists():
+        deltas = ["latentsync_unet.pt"] + [d for d in deltas if d != "latentsync_unet.pt"]
     videos = sorted([p.name for p in AVATARS_DIR.glob("*.mp4")]) if AVATARS_DIR.exists() else []
     return {
         "ok": True,
         "engine": "zn-runpod-serverless-4090-512",
         "gpu": gpu,
-        "latentsyncReady": (LATENTSYNC_DIR / "checkpoints" / "sd-vae-ft-mse").exists() and len(deltas) > 0,
+        "latentsyncReady": (LATENTSYNC_DIR / "checkpoints" / "sd-vae-ft-mse").exists(),
         "indexttsReady": (INDEXTTS_DIR / "checkpoints" / "gpt.pth").exists(),
         "deltas": deltas,
         "baseVideos": videos,
@@ -254,11 +282,11 @@ def _handle_tts(inp: dict):
     if not (INDEXTTS_DIR / "checkpoints" / "gpt.pth").exists():
         return {"ok": False, "error": "IndexTTS-2.5 not installed on /runpod-volume/index-tts"}
 
-    speed = float(inp.get("speed") or 1.05)
+    speed = float(inp.get("speed") or 1.0)
     t0 = time.time()
     with tempfile.TemporaryDirectory(prefix="zn_tts_") as td:
         tdp = Path(td)
-        ref_raw = tdp / "ref_in.wav"
+        ref_raw = tdp / "ref_in.bin"
         if inp.get("refAudioUrl"):
             _download_file(inp["refAudioUrl"], ref_raw)
         elif inp.get("refAudioBase64"):
@@ -295,10 +323,12 @@ def _handle_tts(inp: dict):
             }
             os.chdir(str(INDEXTTS_DIR))
             from indextts.infer_v2 import IndexTTS2
+            use_bf16 = bool(torch.cuda.is_available() and torch.cuda.is_bf16_supported())
             _loaded_tts = IndexTTS2(
                 cfg_path=str(ckpt_root / "config.yaml"),
                 model_dir=str(ckpt_root),
-                use_fp16=True,
+                use_bf16=use_bf16,
+                use_fp16=not use_bf16,
                 device="cuda:0",
                 use_cuda_kernel=False,
                 use_qwen_emo=False,
@@ -306,20 +336,41 @@ def _handle_tts(inp: dict):
             )
 
         out_1x = tdp / "out_1x.wav"
-        out_final = tdp / "out.mp3"
+        out_wav = tdp / "out_final.wav"
         os.chdir(str(INDEXTTS_DIR))
         _loaded_tts.infer(spk_audio_prompt=str(ref_wav), text=text, output_path=str(out_1x), lang="zh")
 
-        flt = f"atempo={max(0.7, min(1.4, speed)):.3f}" if abs(speed - 1.0) >= 0.03 else "anull"
-        subprocess.run(
-            ["ffmpeg", "-y", "-loglevel", "error", "-i", str(out_1x), "-filter:a", flt, "-c:a", "libmp3lame", "-b:a", "128k", "-ar", "24000", "-ac", "1", str(out_final)],
-            check=True,
-        )
-        dur = _probe_duration(out_final)
+        if abs(speed - 1.0) >= 0.02:
+            flt = f"atempo={max(0.7, min(1.4, speed)):.3f}"
+            subprocess.run(
+                ["ffmpeg", "-y", "-loglevel", "error", "-i", str(out_1x), "-filter:a", flt, "-acodec", "pcm_s16le", "-ar", "24000", "-ac", "1", str(out_wav)],
+                check=True,
+            )
+        else:
+            # 1.0X natural speed: bypass atempo completely for zero phase-vocoder distortion!
+            subprocess.run(
+                ["ffmpeg", "-y", "-loglevel", "error", "-i", str(out_1x), "-acodec", "pcm_s16le", "-ar", "24000", "-ac", "1", str(out_wav)],
+                check=True,
+            )
+
+        # Return lossless 24kHz WAV when <= 6MB (~125s speech), else crisp 192k MP3 so base64 stays under RunPod 10MB cap
+        if out_wav.stat().st_size <= 6 * 1024 * 1024:
+            send_file = out_wav
+            ctype = "audio/wav"
+        else:
+            out_mp3 = tdp / "out.mp3"
+            subprocess.run(
+                ["ffmpeg", "-y", "-loglevel", "error", "-i", str(out_wav), "-c:a", "libmp3lame", "-b:a", "192k", "-ar", "24000", "-ac", "1", str(out_mp3)],
+                check=True,
+            )
+            send_file = out_mp3
+            ctype = "audio/mpeg"
+
+        dur = _probe_duration(send_file)
         return {
             "ok": True,
-            "audioBase64": base64.b64encode(out_final.read_bytes()).decode("ascii"),
-            "contentType": "audio/mpeg",
+            "audioBase64": base64.b64encode(send_file.read_bytes()).decode("ascii"),
+            "contentType": ctype,
             "durationSec": dur,
             "elapsedSec": round(time.time() - t0, 2),
         }
@@ -327,10 +378,10 @@ def _handle_tts(inp: dict):
 
 def _handle_compose(inp: dict, job):
     t0 = time.time()
-    delta_file = str(inp.get("deltaFile") or "wanglin_ls16_512_delta.pt")
+    delta_file = str(inp.get("deltaFile") or "latentsync_unet.pt")
     base_video_file = str(inp.get("baseVideoFile") or "avatar1_25fps.mp4")
-    steps = max(8, min(30, int(inp.get("steps") or 14)))
-    guidance = float(inp.get("guidance") or 1.2)
+    steps = max(8, min(30, int(inp.get("steps") or 20)))
+    guidance = float(inp.get("guidance") or 1.5)
     num_frames = max(8, min(20, int(inp.get("numFrames") or 16)))
     enable_deepcache = bool(inp.get("enableDeepcache", True))
     req_start_sec = inp.get("startSec")
@@ -359,7 +410,7 @@ def _handle_compose(inp: dict, job):
             return {"ok": False, "error": "audioUrl or audioBase64 is required"}
 
         is_last_chunk = bool(inp.get("isLastChunk", True))
-        audio_af = ["apad=pad_dur=0.45"] if is_last_chunk else []
+        audio_af = ["apad=pad_dur=0.20"] if is_last_chunk else []
         ff_audio_cmd = [
             "ffmpeg", "-y", "-loglevel", "error", "-i", str(raw_audio), "-vn",
         ]
@@ -408,7 +459,8 @@ def _handle_compose(inp: dict, job):
             os.environ.pop("ZN_VERIFIED_LMK3_NPY", None)
             os.environ.pop("ZN_VERIFIED_LMK3_START", None)
 
-        runpod.serverless.progress_update(job, {"progress": 20, "stage": f"云端 4090 已就绪，正在 512px 精训渲染（{audio_dur:.1f}s）..."})
+        mode_label = "官方原版 512px" if ckpt_path.name == "latentsync_unet.pt" else "512px 精训"
+        runpod.serverless.progress_update(job, {"progress": 20, "stage": f"云端 4090 已就绪，正在 {mode_label} 渲染（{audio_dur:.1f}s · {steps}步）..."})
 
         pipe = _get_or_load_pipeline(ckpt_path, num_frames=num_frames, enable_deepcache=enable_deepcache)
         out_mp4 = tdp / "out.mp4"
