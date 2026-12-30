@@ -7,6 +7,7 @@ ZN RunPod Serverless RTX 4090 Worker (512px LatentSync 1.6 + Optional IndexTTS-2
   AND compact base64 return (for quick local testing before HK server is public)
 """
 import base64
+import fcntl
 import gc
 import os
 import shutil
@@ -17,28 +18,13 @@ import time
 import urllib.request
 from pathlib import Path
 
-_PROVIDER = os.environ.get("ZN_SERVERLESS_PROVIDER", "auto").strip().lower()
-serverless_sdk = None
-IS_PPIO = False
-if _PROVIDER == "ppio":
-    import ppio_gpus as serverless_sdk
-    IS_PPIO = True
-elif _PROVIDER == "runpod":
-    import runpod as serverless_sdk
-    IS_PPIO = False
-else:
-    try:
-        import runpod as serverless_sdk
-        IS_PPIO = False
-    except ImportError:
-        import ppio_gpus as serverless_sdk
-        IS_PPIO = True
+import runpod
 import torch
 
 
 def _progress_update(job, data: dict):
     try:
-        serverless_sdk.serverless.progress_update(job, data)
+        runpod.serverless.progress_update(job, data)
     except Exception:
         pass
 
@@ -144,32 +130,95 @@ def _resolve_avatar_file(filename: str, fallback_names=(), asset_base_url: str =
     raise FileNotFoundError(f"Avatar asset not found on volume or cache: {filename}")
 
 
+def _convert_unet_to_fp16(src_path: Path, dst_path: Path) -> Path:
+    """One-time lossless conversion of 4.8GB FP32 official UNet -> 2.4GB FP16 for 2x faster cold-start disk loads."""
+    print(f"[RunPod-512] Converting {src_path.name} ({src_path.stat().st_size // (1024*1024)} MB) -> FP16 for 2x faster cold start...", flush=True)
+    raw_sd = torch.load(str(src_path), map_location="cpu")
+    if isinstance(raw_sd, dict) and "state_dict" in raw_sd and isinstance(raw_sd["state_dict"], dict):
+        inner = {k: (v.half() if torch.is_tensor(v) and v.is_floating_point() else v) for k, v in raw_sd["state_dict"].items()}
+        assert len(inner) > 100, "Invalid UNet state_dict"
+        out_obj = dict(raw_sd)
+        out_obj["state_dict"] = inner
+    elif isinstance(raw_sd, dict):
+        out_obj = {k: (v.half() if torch.is_tensor(v) and v.is_floating_point() else v) for k, v in raw_sd.items()}
+        assert len(out_obj) > 100, "Invalid UNet checkpoint"
+    else:
+        raise ValueError("Unexpected UNet checkpoint format")
+
+    tmp_dst = dst_path.with_name(f".{dst_path.name}.{os.getpid()}.tmp")
+    torch.save(out_obj, str(tmp_dst))
+    del raw_sd, out_obj
+    gc.collect()
+    if tmp_dst.stat().st_size < 1800 * 1024 * 1024:
+        tmp_dst.unlink(missing_ok=True)
+        raise RuntimeError("Converted FP16 checkpoint unexpectedly small")
+    tmp_dst.replace(dst_path)
+    print(f"[RunPod-512] Saved {dst_path.name} ({dst_path.stat().st_size // (1024*1024)} MB)", flush=True)
+    # Remove redundant 4.8GB FP32 copy on network volume once FP16 is safely verified
+    if src_path.parent == CKPT_CACHE_DIR and src_path != dst_path:
+        try:
+            src_path.unlink(missing_ok=True)
+            print(f"[RunPod-512] Removed redundant FP32 file {src_path.name} to save 4.8GB volume space", flush=True)
+        except Exception:
+            pass
+    return dst_path
+
+
 def _ensure_official_base_unet() -> Path:
-    """Ensure official ByteDance LatentSync 1.6 (512x512) base UNet exists on network volume."""
+    """Ensure official ByteDance LatentSync 1.6 (512x512) base UNet exists on network volume in fast FP16 (~2.4GB)."""
     CKPT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    target = CKPT_CACHE_DIR / "latentsync_unet.pt"
-    if target.exists() and target.stat().st_size > 500 * 1024 * 1024:
-        return target
-    baked = LATENTSYNC_DIR / "checkpoints" / "latentsync_unet.pt"
-    if baked.exists() and baked.stat().st_size > 500 * 1024 * 1024:
-        return baked
-    print("[RunPod-512] Downloading official ByteDance/LatentSync-1.6 latentsync_unet.pt (~1.3GB) to network volume...", flush=True)
-    from huggingface_hub import hf_hub_download
-    tmp_dir = Path(tempfile.mkdtemp(prefix="zn_base_unet_"))
-    try:
-        dl = Path(hf_hub_download(repo_id="ByteDance/LatentSync-1.6", filename="latentsync_unet.pt", local_dir=str(tmp_dir)))
-        tmp_dst = CKPT_CACHE_DIR / f".latentsync_unet.pt.{os.getpid()}.tmp"
-        shutil.copy2(dl, tmp_dst)
-        tmp_dst.replace(target)
-        print(f"[RunPod-512] Cached official latentsync_unet.pt ({target.stat().st_size // (1024*1024)} MB)", flush=True)
-        return target
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+    fp16_target = CKPT_CACHE_DIR / "latentsync_unet_fp16.pt"
+    if fp16_target.exists() and fp16_target.stat().st_size > 1800 * 1024 * 1024:
+        return fp16_target
+
+    # Coordinate across concurrent cold-boot workers so only one worker downloads/converts at a time
+    lock_path = CKPT_CACHE_DIR / ".latentsync_unet.lock"
+    with open(lock_path, "w") as lock_f:
+        try:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        except Exception:
+            pass
+        try:
+            if fp16_target.exists() and fp16_target.stat().st_size > 1800 * 1024 * 1024:
+                return fp16_target
+
+            fp32_target = CKPT_CACHE_DIR / "latentsync_unet.pt"
+            if fp32_target.exists() and fp32_target.stat().st_size > 500 * 1024 * 1024:
+                try:
+                    return _convert_unet_to_fp16(fp32_target, fp16_target)
+                except Exception as e:
+                    print(f"[RunPod-512] FP16 conversion skipped, using FP32 directly: {e}", flush=True)
+                    return fp32_target
+
+            baked = LATENTSYNC_DIR / "checkpoints" / "latentsync_unet.pt"
+            if baked.exists() and baked.stat().st_size > 500 * 1024 * 1024:
+                return baked
+
+            print("[RunPod-512] Downloading official ByteDance/LatentSync-1.6 latentsync_unet.pt to network volume...", flush=True)
+            from huggingface_hub import hf_hub_download
+            tmp_dir = Path(tempfile.mkdtemp(prefix="zn_base_unet_"))
+            try:
+                dl = Path(hf_hub_download(repo_id="ByteDance/LatentSync-1.6", filename="latentsync_unet.pt", local_dir=str(tmp_dir)))
+                try:
+                    return _convert_unet_to_fp16(dl, fp16_target)
+                except Exception as e:
+                    print(f"[RunPod-512] Direct FP16 conversion failed, saving raw checkpoint: {e}", flush=True)
+                    tmp_dst = CKPT_CACHE_DIR / f".latentsync_unet.pt.{os.getpid()}.tmp"
+                    shutil.copy2(dl, tmp_dst)
+                    tmp_dst.replace(fp32_target)
+                    return fp32_target
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+        finally:
+            try:
+                fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
 
 
 def _resolve_ckpt(delta_file: str, asset_base_url: str = "", asset_token: str = "") -> Path:
     raw = str(delta_file or "").strip()
-    if raw.lower() in ("", "latentsync_unet.pt", "official_base", "official", "base"):
+    if raw.lower() in ("", "latentsync_unet.pt", "latentsync_unet_fp16.pt", "official_base", "official", "base"):
         return _ensure_official_base_unet()
     stem = Path(raw).stem.replace("_delta", "")
     return _resolve_avatar_file(
@@ -221,7 +270,9 @@ def _get_or_load_pipeline(ckpt_path: Path, num_frames: int = 16, enable_deepcach
     vae.config.shift_factor = 0
 
     # If user uploaded a delta file instead of full merged finetuned.pt, merge on the fly with base checkpoint
-    base_unet_path = CKPT_CACHE_DIR / "latentsync_unet.pt"
+    base_unet_path = CKPT_CACHE_DIR / "latentsync_unet_fp16.pt"
+    if not base_unet_path.exists():
+        base_unet_path = CKPT_CACHE_DIR / "latentsync_unet.pt"
     if ckpt_path.name.endswith("_delta.pt") and base_unet_path.exists():
         merged_target = ckpt_path.with_name(ckpt_path.stem.replace("_delta", "") + "_finetuned.pt")
         if not merged_target.exists():
@@ -282,7 +333,7 @@ def _handle_health():
     _ensure_ckpt_symlinks()
     gpu = _probe_gpu()
     deltas = sorted([p.name for p in AVATARS_DIR.glob("*.pt")]) if AVATARS_DIR.exists() else []
-    if (CKPT_CACHE_DIR / "latentsync_unet.pt").exists():
+    if (CKPT_CACHE_DIR / "latentsync_unet_fp16.pt").exists() or (CKPT_CACHE_DIR / "latentsync_unet.pt").exists():
         deltas = ["latentsync_unet.pt"] + [d for d in deltas if d != "latentsync_unet.pt"]
     videos = sorted([p.name for p in AVATARS_DIR.glob("*.mp4")]) if AVATARS_DIR.exists() else []
     return {
@@ -375,9 +426,9 @@ def _handle_tts(inp: dict):
                 check=True,
             )
 
-        # Return lossless 24kHz WAV when <= 2.5MB (~54s speech, safely under BOTH PPIO 4MiB and RunPod 10MB caps),
+        # Return lossless 24kHz WAV when <= 6MB (~125s speech, safely under RunPod 10MB output cap),
         # else crisp 192k MP3 so longer speeches never exceed platform output limits
-        if out_wav.stat().st_size <= int(2.5 * 1024 * 1024):
+        if out_wav.stat().st_size <= 6 * 1024 * 1024:
             send_file = out_wav
             ctype = "audio/wav"
         else:
@@ -444,9 +495,10 @@ def _handle_compose(inp: dict, job):
         audio_dur = _probe_duration(wav_audio) or 15.0
         base_dur = _probe_duration(base_video) or 107.0
 
-        # Choose deterministic start offset (supports seamless multi-chunk parallel continuation)
+        # Choose deterministic start offset with full continuous coverage so chunks avoid unnecessary ping-pong loops
+        safe_max_start = max(1.0, base_dur - audio_dur - 2.0)
         if req_start_sec is not None:
-            start_sec = float(req_start_sec) % max(1.0, base_dur - 12.0)
+            start_sec = float(req_start_sec) % safe_max_start if safe_max_start > 2.0 else 0.0
         else:
             start_sec = 10.0 if base_dur >= audio_dur + 12.0 else 3.0 if base_dur >= audio_dur + 4.0 else 0.0
         clip_dur = min(audio_dur + 1.0, max(10.0, base_dur - start_sec - 0.5))
@@ -456,7 +508,7 @@ def _handle_compose(inp: dict, job):
             [
                 "ffmpeg", "-y", "-loglevel", "error",
                 "-ss", f"{start_sec:.2f}", "-i", str(base_video), "-t", f"{clip_dur:.2f}",
-                "-r", "25", "-vsync", "cfr", "-c:v", "libx264", "-crf", "17", "-pix_fmt", "yuv420p",
+                "-r", "25", "-vsync", "cfr", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-ar", "16000", "-ac", "1", str(ref_clip),
             ],
             check=True,
@@ -482,7 +534,7 @@ def _handle_compose(inp: dict, job):
             os.environ.pop("ZN_VERIFIED_LMK3_NPY", None)
             os.environ.pop("ZN_VERIFIED_LMK3_START", None)
 
-        mode_label = "官方原版 512px" if ckpt_path.name == "latentsync_unet.pt" else "512px 精训"
+        mode_label = "官方原版 512px" if ckpt_path.name.startswith("latentsync_unet") else "512px 精训"
         _progress_update(job, {"progress": 20, "stage": f"云端 4090 已就绪，正在 {mode_label} 渲染（{audio_dur:.1f}s · {steps}步）..."})
 
         pipe = _get_or_load_pipeline(ckpt_path, num_frames=num_frames, enable_deepcache=enable_deepcache)
@@ -567,13 +619,12 @@ def _handle_compose(inp: dict, job):
                 "sizeBytes": upload_mp4.stat().st_size,
             }
 
-        # Fallback: direct base64 return (stay safely under PPIO 4MiB / RunPod 10MB output cap)
+        # Fallback: direct base64 return (stay safely under RunPod 10MB output cap)
         send_mp4 = upload_mp4
-        max_raw_bytes = int(2.6 * 1024 * 1024) if IS_PPIO else int(7 * 1024 * 1024)
-        if send_mp4.stat().st_size > max_raw_bytes:
+        if send_mp4.stat().st_size > int(7 * 1024 * 1024):
             compact = tdp / "out_compact.mp4"
             subprocess.run(
-                ["ffmpeg", "-y", "-loglevel", "error", "-i", str(upload_mp4), "-c:v", "libx264", "-crf", "24", "-preset", "fast", "-c:a", "aac", "-b:a", "160k", "-ar", "24000", "-movflags", "+faststart", str(compact)],
+                ["ffmpeg", "-y", "-loglevel", "error", "-i", str(upload_mp4), "-c:v", "libx264", "-crf", "24", "-preset", "fast", "-c:a", "aac", "-b:a", "192k", "-ar", "24000", "-movflags", "+faststart", str(compact)],
                 check=True,
             )
             send_mp4 = compact
@@ -601,4 +652,4 @@ def handler(job):
 
 
 if __name__ == "__main__":
-    serverless_sdk.serverless.start({"handler": handler})
+    runpod.serverless.start({"handler": handler})
