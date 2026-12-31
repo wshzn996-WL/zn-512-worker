@@ -44,6 +44,7 @@ LOCAL_CACHE_AVATARS = Path("/tmp/zn_avatars")
 LOCAL_CACHE_AVATARS.mkdir(parents=True, exist_ok=True)
 CKPT_CACHE_DIR = VOLUME_DIR / "checkpoints"
 INDEXTTS_DIR = VOLUME_DIR / "index-tts"
+MUSETALK_VOL_DIR = VOLUME_DIR / "musetalk"
 
 if str(LATENTSYNC_DIR) not in sys.path:
     sys.path.insert(0, str(LATENTSYNC_DIR))
@@ -56,13 +57,14 @@ if torch.cuda.is_available():
 _loaded_pipe = None
 _loaded_ckpt_key = None
 _loaded_tts = None
+_loaded_mt = None
 
 
 def _unload_tts():
-    """Free IndexTTS-2.5 (~6.8GB VRAM) before LatentSync 512px runs so 18-20GB cards (RTX 4000 Ada) never OOM."""
+    """Free IndexTTS-2.5 (~6.8GB VRAM) before video engines run so GPUs never OOM."""
     global _loaded_tts
     if _loaded_tts is not None:
-        print("[RunPod-512] Unloading IndexTTS-2.5 from VRAM before LatentSync render...", flush=True)
+        print("[RunPod-512] Unloading IndexTTS-2.5 from VRAM...", flush=True)
         try:
             del _loaded_tts
         except Exception:
@@ -74,16 +76,31 @@ def _unload_tts():
 
 
 def _unload_pipeline():
-    """Free LatentSync 1.6 (~10GB VRAM) before IndexTTS-2.5 runs so 18-20GB cards never OOM."""
+    """Free LatentSync 1.6 (~10GB VRAM) before other engines run."""
     global _loaded_pipe, _loaded_ckpt_key
     if _loaded_pipe is not None:
-        print("[RunPod-512] Unloading LatentSync pipeline from VRAM before IndexTTS-2.5...", flush=True)
+        print("[RunPod-512] Unloading LatentSync pipeline from VRAM...", flush=True)
         try:
             del _loaded_pipe
         except Exception:
             pass
         _loaded_pipe = None
         _loaded_ckpt_key = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
+def _unload_musetalk():
+    """Free MuseTalk 1.5 (~4GB VRAM) before other engines run."""
+    global _loaded_mt
+    if _loaded_mt is not None:
+        print("[RunPod-512] Unloading MuseTalk 1.5 from VRAM...", flush=True)
+        try:
+            del _loaded_mt
+        except Exception:
+            pass
+        _loaded_mt = None
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -264,8 +281,9 @@ def _resolve_ckpt(delta_file: str, asset_base_url: str = "", asset_token: str = 
 
 def _get_or_load_pipeline(ckpt_path: Path, num_frames: int = 16, enable_deepcache: bool = True):
     global _loaded_pipe, _loaded_ckpt_key
-    # Always release IndexTTS-2.5 before LatentSync so 20GB (18.3GiB) GPUs never run out of VRAM!
+    # Always release other engines before LatentSync so GPUs never run out of VRAM
     _unload_tts()
+    _unload_musetalk()
     key = (str(ckpt_path), int(num_frames), bool(enable_deepcache))
     if _loaded_pipe is not None and _loaded_ckpt_key == key:
         return _loaded_pipe
@@ -390,8 +408,9 @@ def _handle_tts(inp: dict):
     if not (INDEXTTS_DIR / "checkpoints" / "gpt.pth").exists():
         return {"ok": False, "error": "IndexTTS-2.5 not installed on /runpod-volume/index-tts"}
 
-    # Release LatentSync UNet/VAE if previously loaded on this worker so 20GB GPUs stay well within VRAM
+    # Release video engines if previously loaded on this worker
     _unload_pipeline()
+    _unload_musetalk()
 
     speed = float(inp.get("speed") or 1.0)
     t0 = time.time()
@@ -488,7 +507,359 @@ def _handle_tts(inp: dict):
         }
 
 
+def _build_mt_lower_mask(w: int, h: int, upper_ratio: float = 0.48):
+    import cv2
+    import numpy as np
+    mask = np.zeros((h, w), dtype=np.float32)
+    cy = int(h * (upper_ratio + (1.0 - upper_ratio) * 0.52))
+    cx = w // 2
+    rx = max(4, int(w * 0.44))
+    ry = max(4, int(h * (1.0 - upper_ratio) * 0.47))
+    cv2.ellipse(mask, (cx, cy), (rx, ry), 0, 0, 360, 1.0, -1)
+    mask[:int(h * upper_ratio), :] = 0.0
+    k = max(5, (int(min(w, h) * 0.14) // 2) * 2 + 1)
+    mask = cv2.GaussianBlur(mask, (k, k), 0)
+    mask = np.clip(mask * 1.15, 0.0, 1.0)
+    return mask[:, :, None]
+
+
+def _blend_mt_face(ori_frame, gen_face_256, bbox, mask_cache: dict):
+    import cv2
+    import numpy as np
+    x1, y1, x2, y2 = bbox
+    h_img, w_img = ori_frame.shape[:2]
+    x1 = max(0, min(w_img - 2, x1))
+    y1 = max(0, min(h_img - 2, y1))
+    x2 = max(x1 + 2, min(w_img, x2))
+    y2 = max(y1 + 2, min(h_img, y2))
+    bw, bh = x2 - x1, y2 - y1
+    resized = cv2.resize(gen_face_256, (bw, bh), interpolation=cv2.INTER_CUBIC)
+    alpha = mask_cache.get((bw, bh))
+    if alpha is None:
+        alpha = _build_mt_lower_mask(bw, bh, upper_ratio=0.48)
+        if len(mask_cache) > 64:
+            mask_cache.clear()
+        mask_cache[(bw, bh)] = alpha
+    out = ori_frame.copy()
+    roi = out[y1:y2, x1:x2].astype(np.float32)
+    out[y1:y2, x1:x2] = np.clip(resized.astype(np.float32) * alpha + roi * (1.0 - alpha), 0, 255).astype(np.uint8)
+    return out
+
+
+def _ensure_musetalk():
+    """Load official MuseTalk 1.5 (single-step ~10x faster lip-sync) with zero mmcv/mmdet dependencies."""
+    global _loaded_mt
+    _unload_tts()
+    _unload_pipeline()
+    if _loaded_mt is not None:
+        return _loaded_mt
+
+    MUSETALK_VOL_DIR.mkdir(parents=True, exist_ok=True)
+    repo_dir = MUSETALK_VOL_DIR / "repo"
+    models_dir = MUSETALK_VOL_DIR / "models"
+    unet_cfg = models_dir / "musetalkV15" / "musetalk.json"
+    unet_fp16 = models_dir / "musetalkV15" / "unet_fp16.pth"
+    unet_raw = models_dir / "musetalkV15" / "unet.pth"
+    whisper_dir = models_dir / "whisper"
+
+    lock_path = MUSETALK_VOL_DIR / ".musetalk.lock"
+    with open(lock_path, "w") as lock_f:
+        try:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        except Exception:
+            pass
+        try:
+            if not (repo_dir / "musetalk" / "models" / "unet.py").exists():
+                print("[RunPod-MT15] Cloning TMElyralab/MuseTalk source onto volume...", flush=True)
+                tmp_repo = MUSETALK_VOL_DIR / f".repo_{os.getpid()}"
+                shutil.rmtree(tmp_repo, ignore_errors=True)
+                subprocess.run(["git", "clone", "--depth", "1", "https://github.com/TMElyralab/MuseTalk.git", str(tmp_repo)], check=True, timeout=120)
+                if not repo_dir.exists():
+                    tmp_repo.replace(repo_dir)
+                else:
+                    shutil.rmtree(tmp_repo, ignore_errors=True)
+
+            from huggingface_hub import hf_hub_download, snapshot_download
+            if not unet_cfg.exists():
+                hf_hub_download(repo_id="TMElyralab/MuseTalk", filename="musetalkV15/musetalk.json", local_dir=str(models_dir))
+            if not (unet_fp16.exists() and unet_fp16.stat().st_size > 1_000_000_000):
+                if not (unet_raw.exists() and unet_raw.stat().st_size > 1_000_000_000):
+                    print("[RunPod-MT15] Downloading MuseTalk 1.5 unet.pth to volume...", flush=True)
+                    hf_hub_download(repo_id="TMElyralab/MuseTalk", filename="musetalkV15/unet.pth", local_dir=str(models_dir))
+                try:
+                    sd = torch.load(str(unet_raw), map_location="cpu")
+                    fp16_sd = {k: (v.half() if torch.is_tensor(v) and v.is_floating_point() else v) for k, v in sd.items()}
+                    tmp_f = unet_fp16.with_name(f".unet_fp16.{os.getpid()}.tmp")
+                    torch.save(fp16_sd, str(tmp_f))
+                    del sd, fp16_sd
+                    gc.collect()
+                    if tmp_f.stat().st_size > 1_000_000_000:
+                        tmp_f.replace(unet_fp16)
+                        try:
+                            unet_raw.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                    else:
+                        tmp_f.unlink(missing_ok=True)
+                except Exception as e:
+                    print(f"[RunPod-MT15] FP16 conversion skipped: {e}", flush=True)
+
+            if not (whisper_dir / "config.json").exists():
+                print("[RunPod-MT15] Downloading openai/whisper-tiny (~150MB)...", flush=True)
+                snapshot_download(
+                    repo_id="openai/whisper-tiny",
+                    local_dir=str(whisper_dir),
+                    allow_patterns=["*.json", "model.safetensors", "pytorch_model.bin"],
+                )
+        finally:
+            try:
+                fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+
+    if str(repo_dir) not in sys.path:
+        sys.path.insert(0, str(repo_dir))
+    from musetalk.models.vae import VAE
+    from musetalk.models.unet import UNet, PositionalEncoding
+    from musetalk.utils.audio_processor import AudioProcessor
+    from transformers import WhisperModel
+
+    unet_path = unet_fp16 if unet_fp16.exists() else unet_raw
+    vae_path = LATENTSYNC_DIR / "checkpoints" / "sd-vae-ft-mse"
+    device = torch.device("cuda:0")
+
+    vae = VAE(model_path=str(vae_path), resized_img=256, use_float16=True)
+    unet = UNet(unet_config=str(unet_cfg), model_path=str(unet_path), use_float16=True, device=device)
+    pe = PositionalEncoding(d_model=384).half().to(device)
+    audio_proc = AudioProcessor(feature_extractor_path=str(whisper_dir))
+    whisper = WhisperModel.from_pretrained(str(whisper_dir)).to(device=device, dtype=torch.float16).eval()
+    whisper.requires_grad_(False)
+
+    _loaded_mt = {
+        "vae": vae,
+        "unet": unet,
+        "pe": pe,
+        "audio_proc": audio_proc,
+        "whisper": whisper,
+        "device": device,
+    }
+    return _loaded_mt
+
+
+def _get_or_build_mt_avatar_cache(base_video: Path, mt: dict, start_sec: float = 10.0, max_frames: int = 375):
+    """Cache MuseTalk 1.5 face bboxes + VAE latents per avatar on volume (first time ~5s, future runs 0.05s)."""
+    import cv2
+    base_dur = _probe_duration(base_video) or 30.0
+    eff_start = start_sec if base_dur >= start_sec + 16.0 else 0.0
+    cache_path = base_video.with_name(f"{base_video.stem}_mt15_v1.pt")
+
+    cap = cv2.VideoCapture(str(base_video))
+    fps_src = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    if eff_start > 0:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(round(eff_start * fps_src)))
+    frames = []
+    try:
+        while len(frames) < max_frames:
+            ok, fr = cap.read()
+            if not ok:
+                break
+            frames.append(fr)
+    finally:
+        cap.release()
+    if not frames:
+        raise RuntimeError(f"Cannot read frames from avatar video: {base_video}")
+
+    n_frames = len(frames)
+    fsize = base_video.stat().st_size
+    if cache_path.exists():
+        try:
+            cached = torch.load(str(cache_path), map_location="cpu")
+            if (
+                cached.get("size") == fsize
+                and cached.get("n_frames") == n_frames
+                and len(cached.get("coords", [])) == n_frames
+                and len(cached.get("latents", [])) == n_frames
+            ):
+                return frames, cached["coords"], cached["latents"]
+        except Exception:
+            pass
+
+    os.chdir(str(LATENTSYNC_DIR))
+    from latentsync.utils.face_detector import FaceDetector
+    os.environ.pop("ZN_VERIFIED_LMK3_NPY", None)
+    os.environ.pop("ZN_VERIFIED_LMK3_START", None)
+    det = FaceDetector(device="cuda")
+
+    h_img, w_img = frames[0].shape[:2]
+    coords = []
+    latents = []
+    last_bbox = None
+    for fr in frames:
+        rgb = cv2.cvtColor(fr, cv2.COLOR_BGR2RGB)
+        dets = det._detect_faces(rgb, thresh=0.45)
+        if len(dets) > 0:
+            best = max(dets, key=lambda d: (d[2] - d[0]) * (d[3] - d[1]))
+            x1, y1, x2, y2 = [int(round(float(v))) for v in best[:4]]
+            extra = max(10, int((y2 - y1) * 0.06))
+            y2 = min(h_img, y2 + extra)
+            x1, y1, x2 = max(0, x1), max(0, y1), min(w_img, x2)
+            if x2 - x1 >= 32 and y2 - y1 >= 32:
+                last_bbox = (x1, y1, x2, y2)
+        bbox = last_bbox or (w_img // 4, h_img // 6, w_img * 3 // 4, h_img * 2 // 3)
+        coords.append(bbox)
+        bx1, by1, bx2, by2 = bbox
+        crop_256 = cv2.resize(fr[by1:by2, bx1:bx2], (256, 256), interpolation=cv2.INTER_LANCZOS4)
+        lat = mt["vae"].get_latents_for_unet(crop_256).detach().cpu().half()
+        latents.append(lat)
+
+    try:
+        tmp_c = cache_path.with_name(f".{cache_path.name}.{os.getpid()}.tmp")
+        torch.save({"size": fsize, "n_frames": n_frames, "coords": coords, "latents": latents}, str(tmp_c))
+        tmp_c.replace(cache_path)
+    except Exception:
+        pass
+    return frames, coords, latents
+
+
+@torch.no_grad()
+def _handle_compose_musetalk(inp: dict, job):
+    t0 = time.time()
+    base_video_file = str(inp.get("baseVideoFile") or "avatar1_25fps.mp4")
+    asset_base_url = str(inp.get("assetBaseUrl") or os.environ.get("ZN_ASSET_BASE_URL") or "").strip()
+    asset_token = str(inp.get("assetToken") or os.environ.get("ZN_ASSET_TOKEN") or "").strip()
+
+    base_video = _resolve_avatar_file(
+        base_video_file,
+        fallback_names=("avatar1_25fps.mp4",),
+        asset_base_url=asset_base_url,
+        asset_token=asset_token,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="zn_mt15_") as td:
+        tdp = Path(td)
+        raw_audio = tdp / "audio_in.bin"
+        wav_16k = tdp / "audio_16k.wav"
+        wav_24k = tdp / "audio_24k.wav"
+
+        if inp.get("audioUrl"):
+            _download_file(inp["audioUrl"], raw_audio, headers={"X-Transfer-Token": str(inp.get("transferToken") or "")})
+        elif inp.get("audioBase64"):
+            raw_audio.write_bytes(base64.b64decode(inp["audioBase64"]))
+        else:
+            return {"ok": False, "error": "audioUrl or audioBase64 is required"}
+
+        is_last_chunk = bool(inp.get("isLastChunk", True))
+        af_args = ["-af", "apad=pad_dur=0.20"] if is_last_chunk else []
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(raw_audio), "-vn", *af_args, "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", str(wav_16k)], check=True)
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(raw_audio), "-vn", *af_args, "-acodec", "pcm_s16le", "-ar", "24000", "-ac", "1", str(wav_24k)], check=True)
+        audio_dur = _probe_duration(wav_24k) or 15.0
+
+        _progress_update(job, {"progress": 18, "stage": f"云端 4090 已就绪，正在 MuseTalk 1.5 极速渲染（{audio_dur:.1f}s）..."})
+        mt = _ensure_musetalk()
+        frames, coords, latents = _get_or_build_mt_avatar_cache(base_video, mt)
+
+        fps = 25
+        whisper_feats, librosa_len = mt["audio_proc"].get_audio_feature(str(wav_16k), weight_dtype=torch.float16)
+        whisper_chunks = mt["audio_proc"].get_whisper_chunk(
+            whisper_feats,
+            mt["device"],
+            torch.float16,
+            mt["whisper"],
+            librosa_len,
+            fps=fps,
+            audio_padding_length_left=2,
+            audio_padding_length_right=2,
+        )
+        total_frames = len(whisper_chunks)
+        if total_frames == 0:
+            return {"ok": False, "error": "Audio too short for MuseTalk 1.5"}
+
+        frame_cycle = frames + frames[::-1]
+        coord_cycle = coords + coords[::-1]
+        latent_cycle = latents + latents[::-1]
+        cycle_len = len(frame_cycle)
+        h_img, w_img = frames[0].shape[:2]
+
+        out_mp4 = tdp / "out_mt15.mp4"
+        ff_proc = subprocess.Popen(
+            [
+                "ffmpeg", "-y", "-v", "error",
+                "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "bgr24",
+                "-s", f"{w_img}x{h_img}", "-r", str(fps), "-i", "pipe:0",
+                "-i", str(wav_24k),
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "192k", "-ar", "24000", "-ac", "1",
+                "-movflags", "+faststart", "-shortest", str(out_mp4),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+
+        batch_size = 16
+        timesteps = torch.tensor([0], device=mt["device"])
+        mask_cache = {}
+        try:
+            assert ff_proc.stdin is not None
+            for start in range(0, total_frames, batch_size):
+                end = min(total_frames, start + batch_size)
+                w_batch = whisper_chunks[start:end].to(mt["device"], dtype=torch.float16)
+                l_batch = torch.cat([latent_cycle[i % cycle_len] for i in range(start, end)], dim=0).to(mt["device"], dtype=torch.float16)
+                audio_embed = mt["pe"](w_batch)
+                pred_latents = mt["unet"].model(l_batch, timesteps, encoder_hidden_states=audio_embed).sample
+                recon_bgr = mt["vae"].decode_latents(pred_latents)
+                for bi, face_bgr in enumerate(recon_bgr):
+                    fi = start + bi
+                    blended = _blend_mt_face(frame_cycle[fi % cycle_len], face_bgr, coord_cycle[fi % cycle_len], mask_cache)
+                    ff_proc.stdin.write(blended.tobytes())
+            ff_proc.stdin.close()
+            ff_err = ff_proc.stderr.read().decode("utf-8", "replace") if ff_proc.stderr else ""
+            rc = ff_proc.wait(timeout=180)
+            if rc != 0 or not out_mp4.exists():
+                return {"ok": False, "error": f"MuseTalk ffmpeg failed: {ff_err[-240:]}"}
+        finally:
+            if ff_proc.poll() is None:
+                ff_proc.kill()
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        dur = _probe_duration(out_mp4) or audio_dur
+        elapsed_ms = int((time.time() - t0) * 1000)
+        upload_url = str(inp.get("uploadUrl") or "").strip()
+        if upload_url:
+            _progress_update(job, {"progress": 92, "stage": "MuseTalk 极速成片回传中..."})
+            _upload_file(upload_url, out_mp4, token=str(inp.get("transferToken") or ""))
+            return {
+                "ok": True,
+                "uploaded": True,
+                "engine": "musetalk",
+                "durationSec": dur,
+                "elapsedMs": elapsed_ms,
+                "sizeBytes": out_mp4.stat().st_size,
+            }
+
+        send_mp4 = out_mp4
+        if send_mp4.stat().st_size > int(7 * 1024 * 1024):
+            compact = tdp / "out_mt_compact.mp4"
+            subprocess.run(
+                ["ffmpeg", "-y", "-loglevel", "error", "-i", str(out_mp4), "-c:v", "libx264", "-crf", "24", "-preset", "fast", "-c:a", "aac", "-b:a", "192k", "-ar", "24000", "-movflags", "+faststart", str(compact)],
+                check=True,
+            )
+            send_mp4 = compact
+        return {
+            "ok": True,
+            "engine": "musetalk",
+            "videoBase64": base64.b64encode(send_mp4.read_bytes()).decode("ascii"),
+            "durationSec": dur,
+            "elapsedMs": elapsed_ms,
+            "sizeBytes": send_mp4.stat().st_size,
+        }
+
+
 def _handle_compose(inp: dict, job):
+    if str(inp.get("engine") or "").strip().lower() == "musetalk":
+        return _handle_compose_musetalk(inp, job)
     t0 = time.time()
     delta_file = str(inp.get("deltaFile") or "latentsync_unet.pt")
     base_video_file = str(inp.get("baseVideoFile") or "avatar1_25fps.mp4")
