@@ -18,6 +18,8 @@ import time
 import urllib.request
 from pathlib import Path
 
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 import runpod
 import torch
 
@@ -54,6 +56,37 @@ if torch.cuda.is_available():
 _loaded_pipe = None
 _loaded_ckpt_key = None
 _loaded_tts = None
+
+
+def _unload_tts():
+    """Free IndexTTS-2.5 (~6.8GB VRAM) before LatentSync 512px runs so 18-20GB cards (RTX 4000 Ada) never OOM."""
+    global _loaded_tts
+    if _loaded_tts is not None:
+        print("[RunPod-512] Unloading IndexTTS-2.5 from VRAM before LatentSync render...", flush=True)
+        try:
+            del _loaded_tts
+        except Exception:
+            pass
+        _loaded_tts = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
+def _unload_pipeline():
+    """Free LatentSync 1.6 (~10GB VRAM) before IndexTTS-2.5 runs so 18-20GB cards never OOM."""
+    global _loaded_pipe, _loaded_ckpt_key
+    if _loaded_pipe is not None:
+        print("[RunPod-512] Unloading LatentSync pipeline from VRAM before IndexTTS-2.5...", flush=True)
+        try:
+            del _loaded_pipe
+        except Exception:
+            pass
+        _loaded_pipe = None
+        _loaded_ckpt_key = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
 
 def _ensure_ckpt_symlinks():
@@ -231,6 +264,8 @@ def _resolve_ckpt(delta_file: str, asset_base_url: str = "", asset_token: str = 
 
 def _get_or_load_pipeline(ckpt_path: Path, num_frames: int = 16, enable_deepcache: bool = True):
     global _loaded_pipe, _loaded_ckpt_key
+    # Always release IndexTTS-2.5 before LatentSync so 20GB (18.3GiB) GPUs never run out of VRAM!
+    _unload_tts()
     key = (str(ckpt_path), int(num_frames), bool(enable_deepcache))
     if _loaded_pipe is not None and _loaded_ckpt_key == key:
         return _loaded_pipe
@@ -354,6 +389,9 @@ def _handle_tts(inp: dict):
         return {"ok": False, "error": "text is required"}
     if not (INDEXTTS_DIR / "checkpoints" / "gpt.pth").exists():
         return {"ok": False, "error": "IndexTTS-2.5 not installed on /runpod-volume/index-tts"}
+
+    # Release LatentSync UNet/VAE if previously loaded on this worker so 20GB GPUs stay well within VRAM
+    _unload_pipeline()
 
     speed = float(inp.get("speed") or 1.0)
     t0 = time.time()
@@ -544,19 +582,24 @@ def _handle_compose(inp: dict, job):
         os.chdir(str(LATENTSYNC_DIR))
         from accelerate.utils import set_seed
         set_seed(1247)
-        pipe(
-            video_path=str(ref_clip),
-            audio_path=str(wav_audio),
-            video_out_path=str(out_mp4),
-            num_frames=num_frames,
-            num_inference_steps=steps,
-            guidance_scale=guidance,
-            weight_dtype=torch.float16,
-            width=512,
-            height=512,
-            mask_image_path="latentsync/utils/mask.png",
-            temp_dir=str(tmp_dir),
-        )
+        try:
+            pipe(
+                video_path=str(ref_clip),
+                audio_path=str(wav_audio),
+                video_out_path=str(out_mp4),
+                num_frames=num_frames,
+                num_inference_steps=steps,
+                guidance_scale=guidance,
+                weight_dtype=torch.float16,
+                width=512,
+                height=512,
+                mask_image_path="latentsync/utils/mask.png",
+                temp_dir=str(tmp_dir),
+            )
+        finally:
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
         if not out_mp4.exists():
             return {"ok": False, "error": "LatentSync did not produce output video"}
